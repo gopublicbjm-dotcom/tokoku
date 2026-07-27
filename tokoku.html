@@ -257,6 +257,7 @@ function migrateState(s){
   if(!s.stats) s.stats = {};
   if(typeof s.stats.labaDigital !== 'number') s.stats.labaDigital = 0;
   if(typeof s.stats.labaBarang !== 'number') s.stats.labaBarang = 0;
+  if(s.products) s.products.forEach(function(p){ if(typeof p.barcode === 'undefined') p.barcode = null; });
   return s;
 }
 /* Upgrades any legacy plaintext-password users (from older data) to salted hashes.
@@ -843,6 +844,7 @@ function formBarang(){
   var opts = state.products.map(function(p){ return '<option value="'+p.id+'">'+esc(p.name)+' (stok '+stokQty(p)+' '+p.unit+')</option>'; }).join('');
   var p0 = state.products[0];
   return '<div class="card" style="padding:14px;">'+
+    '<button type="button" class="btn" style="width:100%;background:var(--green-bg);color:var(--green);font-weight:700;padding:10px;margin-bottom:12px;" onclick="scanForTransaksi()"><i class="fa-solid fa-barcode" style="margin-right:6px;"></i>Scan Barcode Produk</button>'+
     '<label class="fl">Produk</label>'+
     '<select id="bg-produk" onchange="onProdukChange()" style="margin-bottom:12px;">'+opts+'</select>'+
     '<label class="fl">Qty</label>'+
@@ -864,6 +866,14 @@ function onProdukChange(){
   var p = prod(document.getElementById('bg-produk').value);
   setMoneyVal('bg-harga', p.hargaJual);
   renderBarangCalc();
+}
+function scanForTransaksi(){
+  openBarcodeScanner(null, function(code){
+    var p = state.products.find(function(pp){ return pp.barcode && pp.barcode===code; });
+    if(!p){ toast('Barcode "'+code+'" tidak dikenali. Pilih produk manual atau tambahkan barcode ini di menu Stok Barang.'); return; }
+    var sel = document.getElementById('bg-produk');
+    if(sel){ sel.value = p.id; onProdukChange(); toast('Produk ditemukan: '+p.name); }
+  });
 }
 function hitungHPP(p, qty){
   var totalStok = stokQty(p);
@@ -926,6 +936,111 @@ function saveBarang(){
   save(); showReceipt(entry);
 }
 
+/* ==================== SCAN BARCODE (KAMERA) ====================
+   Memakai BarcodeDetector bawaan browser/WebView (Chromium/Android) --
+   TIDAK memerlukan library atau koneksi internet apa pun, konsisten
+   dengan prinsip aplikasi ini yang harus tetap 100% jalan offline.
+   Jika BarcodeDetector atau kamera tidak tersedia (mis. browser lama,
+   iOS Safari lama, izin kamera ditolak), selalu disediakan input manual
+   sebagai jalur cadangan supaya fitur tetap bisa dipakai. */
+var scannerStream = null;
+var scannerRAF = null;
+var scannerTargetInput = null;
+var scannerAfterScan = null;
+
+function openBarcodeScanner(targetInputId, afterScanFn){
+  scannerTargetInput = targetInputId || null;
+  scannerAfterScan = afterScanFn || null;
+  var overlay = document.createElement('div');
+  overlay.id = 'barcode-scan-overlay';
+  overlay.style.cssText = 'position:fixed;inset:0;background:#000;z-index:9999;display:flex;flex-direction:column;';
+  overlay.innerHTML =
+    '<div style="flex:1;position:relative;overflow:hidden;min-height:200px;">'+
+      '<video id="scan-video" autoplay playsinline muted style="width:100%;height:100%;object-fit:cover;"></video>'+
+      '<div style="position:absolute;inset:15%;border:3px solid rgba(255,255,255,.6);border-radius:12px;pointer-events:none;"></div>'+
+      '<button onclick="closeBarcodeScannerOverlay()" style="position:absolute;top:14px;right:14px;width:38px;height:38px;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;border:none;font-size:16px;"><i class="fa-solid fa-xmark"></i></button>'+
+    '</div>'+
+    '<div style="background:var(--card);padding:16px;">'+
+      '<p id="scan-status" style="font-size:12px;color:var(--muted);text-align:center;margin:0 0 12px;">Mengaktifkan kamera...</p>'+
+      '<label class="fl">Atau ketik manual kode barcode</label>'+
+      '<div style="display:flex;gap:8px;">'+
+        '<input type="text" id="scan-manual-input" placeholder="Ketik/tempel kode barcode" style="flex:1;">'+
+        '<button class="btn btn-primary" style="padding:0 16px;" onclick="submitManualScan()">OK</button>'+
+      '</div>'+
+    '</div>';
+  document.body.appendChild(overlay);
+  startBarcodeCamera();
+}
+function closeBarcodeScannerOverlay(){
+  stopBarcodeCamera();
+  var overlay = document.getElementById('barcode-scan-overlay');
+  if(overlay) overlay.remove();
+  scannerTargetInput = null;
+  scannerAfterScan = null;
+}
+function startBarcodeCamera(){
+  var video = document.getElementById('scan-video');
+  var statusEl = document.getElementById('scan-status');
+  if(!video) return;
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    if(statusEl) statusEl.textContent = 'Kamera tidak didukung di perangkat/browser ini. Silakan ketik kode manual di bawah.';
+    return;
+  }
+  navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}}, audio:false}).then(function(stream){
+    scannerStream = stream;
+    video.srcObject = stream;
+    if(!('BarcodeDetector' in window)){
+      if(statusEl) statusEl.textContent = 'Pemindaian otomatis tidak didukung di browser ini. Silakan ketik kode manual di bawah.';
+      return;
+    }
+    var detector;
+    try{ detector = new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e','code_128','code_39','qr_code']}); }
+    catch(e){ try{ detector = new BarcodeDetector(); }catch(e2){ detector = null; } }
+    if(!detector){
+      if(statusEl) statusEl.textContent = 'Pemindaian otomatis tidak didukung di browser ini. Silakan ketik kode manual di bawah.';
+      return;
+    }
+    if(statusEl) statusEl.textContent = 'Arahkan kamera ke barcode produk...';
+    function loop(){
+      if(!scannerStream) return;
+      if(video.readyState>=2){
+        detector.detect(video).then(function(codes){
+          if(!scannerStream) return;
+          if(codes && codes.length>0){ handleScanResult(codes[0].rawValue); return; }
+          scannerRAF = requestAnimationFrame(loop);
+        }).catch(function(){ if(scannerStream) scannerRAF = requestAnimationFrame(loop); });
+      } else {
+        scannerRAF = requestAnimationFrame(loop);
+      }
+    }
+    loop();
+  }).catch(function(err){
+    console.error(err);
+    if(statusEl) statusEl.textContent = 'Tidak bisa mengakses kamera (izin ditolak / tidak tersedia). Silakan ketik kode manual di bawah.';
+  });
+}
+function stopBarcodeCamera(){
+  if(scannerRAF){ cancelAnimationFrame(scannerRAF); scannerRAF = null; }
+  if(scannerStream){
+    scannerStream.getTracks().forEach(function(t){ t.stop(); });
+    scannerStream = null;
+  }
+}
+function submitManualScan(){
+  var v = document.getElementById('scan-manual-input').value.trim();
+  if(!v){ toast('Ketik kode barcode dulu'); return; }
+  handleScanResult(v);
+}
+function handleScanResult(code){
+  var target = scannerTargetInput, cb = scannerAfterScan;
+  closeBarcodeScannerOverlay();
+  if(target){
+    var el = document.getElementById(target);
+    if(el) el.value = code;
+  }
+  if(cb) cb(code);
+}
+
 /* ==================== KELOLA ASET ==================== */
 function pageKelola(){
   var segHtml = '<div class="seg" style="margin:14px 16px 0;"><button class="'+(state.kelolaTab==='saldo'?'active':'')+'" onclick="goKelola(\'saldo\')">Saldo & Kas</button><button class="'+(state.kelolaTab==='stok'?'active':'')+'" onclick="goKelola(\'stok\')">Stok Barang</button></div>';
@@ -986,7 +1101,9 @@ function kelolaStokBody(){
       '<a onclick="openUbahKategoriProduk(\''+p.id+'\')" style="display:inline-block;font-size:9.5px;color:var(--muted);margin-top:4px;cursor:pointer;text-decoration:underline;">+ set kategori</a>';
     return '<div class="card" style="padding:14px;margin-bottom:10px;">'+
       '<div class="row-between">'+
-        '<div><p style="margin:0;font-weight:800;font-size:13.5px;">'+esc(p.name)+'</p><p style="margin:2px 0 0;font-size:11px;color:var(--muted);">Stok: '+stokQty(p)+' '+p.unit+' &middot; Jual: '+rp(p.hargaJual)+'</p>'+kategoriBadge+'</div>'+
+        '<div><p style="margin:0;font-weight:800;font-size:13.5px;">'+esc(p.name)+'</p><p style="margin:2px 0 0;font-size:11px;color:var(--muted);">Stok: '+stokQty(p)+' '+p.unit+' &middot; Jual: '+rp(p.hargaJual)+'</p>'+kategoriBadge+
+        '<p style="margin:4px 0 0;font-size:10px;color:var(--muted);">'+(p.barcode?'Barcode: '+esc(p.barcode)+' &middot; ':'')+'<a onclick="openUbahBarcodeProduk(\''+p.id+'\')" style="color:var(--blue);font-weight:700;cursor:pointer;text-decoration:underline;">'+(p.barcode?'ubah barcode':'+ tambah barcode')+'</a></p>'+
+        '</div>'+
         '<div style="text-align:right;">'+
           '<p style="margin:0;font-size:13px;font-weight:800;">'+rp(stokValue(p))+'</p>'+
           '<p style="margin:2px 0 0;font-size:10.5px;"><a onclick="openRestock(\''+p.id+'\')" style="color:var(--blue);font-weight:700;cursor:pointer;">Restock</a> &nbsp;<a onclick="deleteProduk(\''+p.id+'\')" style="color:var(--red);font-weight:700;cursor:pointer;">Hapus</a></p>'+
@@ -1011,6 +1128,27 @@ function doUbahKategoriProduk(id){
   var kategori = document.getElementById('uk-kategori').value;
   p.kategori = kategori||null;
   save(); closeModal(); render(); toast('Kategori barang diperbarui');
+}
+
+function openUbahBarcodeProduk(id){
+  var p = prod(id);
+  openModal('<p style="font-weight:800;font-size:15px;margin:0 0 14px;">Barcode: '+esc(p.name)+'</p>'+
+    '<label class="fl">Kode Barcode</label>'+
+    '<div style="display:flex;gap:8px;margin-bottom:4px;">'+
+      '<input type="text" id="ub-barcode" value="'+esc(p.barcode||'')+'" placeholder="Scan atau ketik manual" style="flex:1;">'+
+      '<button type="button" class="btn btn-primary" style="padding:0 16px;white-space:nowrap;" onclick="openBarcodeScanner(\'ub-barcode\')"><i class="fa-solid fa-barcode"></i> Scan</button>'+
+    '</div>'+
+    '<div class="row-between" style="margin-top:18px;"><button class="btn" style="background:none;color:var(--sec);font-weight:700;padding:10px;" onclick="closeModal()">Batal</button><button class="btn btn-primary" style="padding:10px 22px;" onclick="doUbahBarcodeProduk(\''+id+'\')">Simpan</button></div>'
+  );
+}
+function doUbahBarcodeProduk(id){
+  var p = prod(id);
+  var barcode = document.getElementById('ub-barcode').value.trim();
+  if(barcode && state.products.some(function(pp){ return pp.id!==id && pp.barcode===barcode; })){
+    toast('Barcode ini sudah dipakai produk lain, tetap disimpan tapi cek kembali datanya');
+  }
+  p.barcode = barcode||null;
+  save(); closeModal(); render(); toast('Barcode barang diperbarui');
 }
 
 function openProdukKategoriManager(){
@@ -1186,6 +1324,11 @@ function doDeleteAkun(id){
 function openBarangBaru(){
   var catOpts = '<option value="">Tanpa kategori</option>'+state.productCategories.map(function(c){ return '<option value="'+c.id+'">'+esc(c.name)+'</option>'; }).join('');
   openModal('<p style="font-weight:800;font-size:15px;margin:0 0 14px;">Tambah Barang Baru</p>'+
+    '<label class="fl">Barcode Produk (opsional)</label>'+
+    '<div style="display:flex;gap:8px;margin-bottom:12px;">'+
+      '<input type="text" id="bb-barcode" placeholder="Scan atau ketik manual" style="flex:1;">'+
+      '<button type="button" class="btn btn-primary" style="padding:0 16px;white-space:nowrap;" onclick="openBarcodeScanner(\'bb-barcode\')"><i class="fa-solid fa-barcode"></i> Scan</button>'+
+    '</div>'+
     '<label class="fl">Nama Barang</label><input type="text" id="bb-nama" placeholder="Contoh: Voucher Fisik 5K" style="margin-bottom:12px;">'+
     '<label class="fl">Kategori Barang</label><select id="bb-kategori" style="margin-bottom:4px;">'+catOpts+'</select>'+
     '<p style="margin:0 0 12px;"><a onclick="openProdukKategoriManager()" style="font-size:11px;color:var(--blue);font-weight:700;cursor:pointer;">+ Kelola Kategori Barang</a></p>'+
@@ -1197,13 +1340,17 @@ function openBarangBaru(){
 }
 function doBarangBaru(){
   var nama = document.getElementById('bb-nama').value.trim();
+  var barcode = document.getElementById('bb-barcode').value.trim();
   var kategori = document.getElementById('bb-kategori').value;
   var satuan = document.getElementById('bb-satuan').value.trim()||'pcs';
   var qty = parseFloat(document.getElementById('bb-qty').value)||0;
   var beli = moneyVal('bb-beli');
   var jual = moneyVal('bb-jual');
   if(!nama){ toast('Nama barang wajib diisi'); return; }
-  state.products.push({id:uid('prod'), name:nama, unit:satuan, kategori:kategori||null, hargaJual:jual, batches: qty>0 ? [{id:uid('b'),qty:qty,hargaBeli:beli,ts:Date.now()}] : []});
+  if(barcode && state.products.some(function(p){ return p.barcode===barcode; })){
+    toast('Barcode ini sudah dipakai produk lain, tetap disimpan tapi cek kembali datanya');
+  }
+  state.products.push({id:uid('prod'), name:nama, unit:satuan, kategori:kategori||null, barcode:barcode||null, hargaJual:jual, batches: qty>0 ? [{id:uid('b'),qty:qty,hargaBeli:beli,ts:Date.now()}] : []});
   save(); closeModal(); render(); toast('Barang baru ditambahkan');
 }
 var restockMode = true; // true = tambah stok, false = kurangi stok
@@ -1651,23 +1798,125 @@ function gdriveGetToken(onReady){
   });
 }
 
+/* ---- Mesin ZIP minimal (metode "stored", tanpa kompresi) -----------------
+   Ditulis sendiri tanpa library eksternal agar backup tetap 100% berfungsi
+   offline (konsisten dengan prinsip aplikasi ini). Cukup untuk 1 file di
+   dalamnya (backup.json), dan tetap bisa dibuka oleh aplikasi zip apa pun
+   (WinRAR/7zip/Files) karena format ZIP standar. */
+function crc32(bytes){
+  if(!crc32.table){
+    var t = [];
+    for(var n=0;n<256;n++){
+      var c=n;
+      for(var k=0;k<8;k++){ c = (c&1) ? (0xEDB88320 ^ (c>>>1)) : (c>>>1); }
+      t[n]=c;
+    }
+    crc32.table = t;
+  }
+  var crc = 0xFFFFFFFF;
+  for(var i=0;i<bytes.length;i++){ crc = (crc>>>8) ^ crc32.table[(crc ^ bytes[i]) & 0xFF]; }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+function dosDateTimeNow(){
+  var d = new Date();
+  return {
+    time: (d.getHours()<<11) | (d.getMinutes()<<5) | (Math.floor(d.getSeconds()/2)),
+    date: ((d.getFullYear()-1980)<<9) | ((d.getMonth()+1)<<5) | d.getDate()
+  };
+}
+function buildZipSingleFile(entryName, contentStr){
+  var nameBytes = new TextEncoder().encode(entryName);
+  var dataBytes = new TextEncoder().encode(contentStr);
+  var crc = crc32(dataBytes);
+  var dt = dosDateTimeNow();
+
+  var localHeader = new Uint8Array(30 + nameBytes.length);
+  var dv = new DataView(localHeader.buffer);
+  dv.setUint32(0, 0x04034b50, true);
+  dv.setUint16(4, 20, true);
+  dv.setUint16(6, 0, true);
+  dv.setUint16(8, 0, true);
+  dv.setUint16(10, dt.time, true);
+  dv.setUint16(12, dt.date, true);
+  dv.setUint32(14, crc, true);
+  dv.setUint32(18, dataBytes.length, true);
+  dv.setUint32(22, dataBytes.length, true);
+  dv.setUint16(26, nameBytes.length, true);
+  dv.setUint16(28, 0, true);
+  localHeader.set(nameBytes, 30);
+
+  var centralHeader = new Uint8Array(46 + nameBytes.length);
+  var dv2 = new DataView(centralHeader.buffer);
+  dv2.setUint32(0, 0x02014b50, true);
+  dv2.setUint16(4, 20, true);
+  dv2.setUint16(6, 20, true);
+  dv2.setUint16(8, 0, true);
+  dv2.setUint16(10, 0, true);
+  dv2.setUint16(12, dt.time, true);
+  dv2.setUint16(14, dt.date, true);
+  dv2.setUint32(16, crc, true);
+  dv2.setUint32(20, dataBytes.length, true);
+  dv2.setUint32(24, dataBytes.length, true);
+  dv2.setUint16(28, nameBytes.length, true);
+  dv2.setUint16(30, 0, true);
+  dv2.setUint16(32, 0, true);
+  dv2.setUint16(34, 0, true);
+  dv2.setUint16(36, 0, true);
+  dv2.setUint32(38, 0, true);
+  dv2.setUint32(42, 0, true);
+  centralHeader.set(nameBytes, 46);
+
+  var eocd = new Uint8Array(22);
+  var dv3 = new DataView(eocd.buffer);
+  var localSize = localHeader.length + dataBytes.length;
+  dv3.setUint32(0, 0x06054b50, true);
+  dv3.setUint16(4, 0, true);
+  dv3.setUint16(6, 0, true);
+  dv3.setUint16(8, 1, true);
+  dv3.setUint16(10, 1, true);
+  dv3.setUint32(12, centralHeader.length, true);
+  dv3.setUint32(16, localSize, true);
+  dv3.setUint16(20, 0, true);
+
+  var total = new Uint8Array(localHeader.length + dataBytes.length + centralHeader.length + eocd.length);
+  var off = 0;
+  total.set(localHeader, off); off += localHeader.length;
+  total.set(dataBytes, off); off += dataBytes.length;
+  total.set(centralHeader, off); off += centralHeader.length;
+  total.set(eocd, off);
+  return total;
+}
+function parseZipSingleFile(arrayBuffer){
+  var dv = new DataView(arrayBuffer);
+  if(dv.getUint32(0, true) !== 0x04034b50) throw new Error('Bukan file zip yang valid');
+  var method = dv.getUint16(8, true);
+  var compSize = dv.getUint32(18, true);
+  var nameLen = dv.getUint16(26, true);
+  var extraLen = dv.getUint16(28, true);
+  if(method !== 0) throw new Error('Format zip ini terkompresi & tidak didukung. Gunakan file backup asli dari aplikasi ini (jangan dibuka-tutup ulang dengan aplikasi zip lain).');
+  var dataStart = 30 + nameLen + extraLen;
+  var dataBytes = new Uint8Array(arrayBuffer, dataStart, compSize);
+  return new TextDecoder('utf-8').decode(dataBytes);
+}
+
 function backupFilename(){
   var d = new Date();
   function p(n){ return n<10 ? '0'+n : ''+n; }
-  return 'tokoku-backup-'+d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+'-'+p(d.getHours())+p(d.getMinutes())+'.json';
+  return 'tokoku-backup-'+d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+'-'+p(d.getHours())+p(d.getMinutes())+'.zip';
 }
 
 /* ---- Export / Import via file ---- */
 function exportBackupFile(){
   try{
-    var data = JSON.stringify(state, null, 2);
-    var blob = new Blob([data], {type:'application/json'});
+    var jsonStr = JSON.stringify(state, null, 2);
+    var zipBytes = buildZipSingleFile('tokoku-backup.json', jsonStr);
+    var blob = new Blob([zipBytes], {type:'application/zip'});
     var url = URL.createObjectURL(blob);
     var a = document.createElement('a');
     a.href = url; a.download = backupFilename();
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(function(){ URL.revokeObjectURL(url); }, 2000);
-    toast('Backup berhasil diunduh');
+    toast('Backup (.zip) berhasil diunduh');
   }catch(e){
     console.error(e);
     toast('Gagal membuat file backup');
@@ -1684,15 +1933,23 @@ function importBackupFile(input){
   var reader = new FileReader();
   reader.onload = function(e){
     try{
-      var parsed = JSON.parse(e.target.result);
+      var buf = e.target.result;
+      var bytes = new Uint8Array(buf);
+      var text;
+      if(bytes.length>=4 && bytes[0]===0x50 && bytes[1]===0x4B && bytes[2]===0x03 && bytes[3]===0x04){
+        text = parseZipSingleFile(buf); // file .zip
+      } else {
+        text = new TextDecoder('utf-8').decode(bytes); // kompatibilitas file .json lama
+      }
+      var parsed = JSON.parse(text);
       restoreStateFromBackup(parsed, 'file');
     }catch(err){
       console.error(err);
-      toast('File backup tidak valid / rusak');
+      toast('File backup tidak valid / rusak'+(err && err.message ? (': '+err.message) : ''));
     }
   };
   reader.onerror = function(){ toast('Gagal membaca file'); };
-  reader.readAsText(file);
+  reader.readAsArrayBuffer(file);
 }
 
 /* ---- Validasi & konfirmasi restore (dipakai file maupun Drive) ---- */
@@ -1860,7 +2117,7 @@ function pageAkun(){
         '<button class="btn" style="flex:1;background:#e8f0fd;color:var(--blue);font-weight:700;padding:10px;border-radius:10px;font-size:12px;" onclick="exportBackupFile()"><i class="fa-solid fa-download" style="margin-right:6px;"></i>Unduh Backup</button>'+
         (isAdmin() ? '<button class="btn" style="flex:1;background:#f1f3f7;color:var(--sec);font-weight:700;padding:10px;border-radius:10px;font-size:12px;" onclick="triggerImportBackupFile()"><i class="fa-solid fa-upload" style="margin-right:6px;"></i>Pulihkan dari File</button>' : '')+
       '</div>'+
-      '<input type="file" id="import-backup-input" accept="application/json,.json" style="display:none;" onchange="importBackupFile(this)">'+
+      '<input type="file" id="import-backup-input" accept="application/zip,.zip,application/json,.json" style="display:none;" onchange="importBackupFile(this)">'+
       (isAdmin() ?
         '<div style="border-top:1px dashed var(--border);padding-top:14px;">'+
           '<p style="margin:0 0 4px;font-weight:700;font-size:13px;"><i class="fa-brands fa-google-drive" style="color:var(--green);margin-right:6px;"></i>Google Drive</p>'+
